@@ -52,9 +52,9 @@ Defaults are one measured run and no warm-ups. CSV output includes host metadata
 
 ### Measurement method and example results
 
-Each measured run starts a fresh consumer process and performs the same synchronous request/acknowledgement loop for the selected number of iterations. Throughput uses total wall-clock time. p50 and p99 are calculated within each run; the displayed latency values are their means across runs, with sample standard deviations. CPU utilization is aggregated across the benchmark and consumer processes and summarized the same way. The benchmark does not pin processes to CPUs or control system load, so run it on an otherwise idle machine and compare results from the same host and software build.
+Each run forks a fresh consumer and performs the same request/acknowledgement workload. Results show mean ± sample standard deviation across runs; CPU use includes both processes. Processes are not CPU-pinned, so results vary with host and system load. CPU use may exceed 100% because both processes are counted.
 
-Example measured on Linux `7.3.6-arch1-2`, x86_64, an 11th Gen Intel Core i5-11400H, with 12 online processors. Each cell is mean round trips/s ± sample standard deviation across five runs, after one warm-up; each run performed 1,000 round trips:
+Example results: Linux `7.3.6-arch1-2`, x86_64, Intel Core i5-11400H; five runs, one warm-up, 1,000 round trips per run. Cells show mean throughput ± sample standard deviation:
 
 | Payload |      Unix socket |      Shared mutex |      SPSC polling |      SPSC eventfd |
 | ------: | ---------------: | ---------------: | ---------------: | ---------------: |
@@ -63,9 +63,7 @@ Example measured on Linux `7.3.6-arch1-2`, x86_64, an 11th Gen Intel Core i5-114
 |   4 KiB |  75,549 ± 1,709 |  92,016 ± 1,001 |  40,852 ± 457 |  35,412 ± 299 |
 |  64 KiB |  11,218 ± 115 |  10,742 ± 194 |   2,644 ± 23 |   2,530 ± 21 |
 
-At 64 bytes, the SPSC polling mode's mean p99 latency was 1.20 ± 0.04 microseconds; the socket baseline was 8.24 ± 1.45 microseconds. At 64 KiB the SPSC mode was slower than the socket and mutex modes, illustrating that results depend on payload size and this implementation's copy-based ring workload. These are example measurements, not performance guarantees. The five-run sample is useful for demonstrating run-to-run variation, but stronger comparisons should use more iterations and runs on a controlled, otherwise idle system.
-
-CPU utilization can exceed 100% because it sums CPU time consumed by both processes.
+At 64 B, SPSC polling p99 was 1.20 ± 0.04 µs versus 8.24 ± 1.45 µs for sockets. At 64 KiB, SPSC was slower than sockets and mutexes. These host-specific samples are illustrative; use longer runs on an idle system for stronger comparisons.
 
 ## Make targets
 
