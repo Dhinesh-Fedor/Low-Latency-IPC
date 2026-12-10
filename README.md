@@ -40,27 +40,32 @@ CTest runs `ring_test` and `ipc_test`. The project builds four executables:
 ./build/ipc_bench --mode socket --size 1024 --iterations 100000
 ./build/ipc_bench --mode shm-mutex --size 1024 --iterations 100000
 ./build/ipc_bench --mode spsc --size 4096 --iterations 100000
-./build/ipc_bench --mode all --size all --iterations 10000
-./build/ipc_bench --mode all --size all --iterations 10000 --csv
+./build/ipc_bench --mode all --size all --iterations 100000 --runs 7 --warmup 2
+./build/ipc_bench --mode all --size all --iterations 100000 --runs 7 --warmup 2 --csv
 ```
 
-Available modes: `socket`, `shm-mutex`, `spsc`, `spsc-unpadded`, `spsc-eventfd`, and `spsc-unpadded-eventfd`. `--size all` tests 64, 256, 1024, 4096, and 65536-byte payloads. CSV output is available with `--csv`.
+Available modes: `socket`, `shm-mutex`, `spsc`, `spsc-unpadded`, `spsc-eventfd`, and `spsc-unpadded-eventfd`. 
+`--size all` tests 64, 256, 1024, 4096, and 65536-byte payloads. 
+`--runs N` repeats each measurement and reports the mean and sample standard deviation. 
+`--warmup N` runs and discards N measurements for each mode and payload size before collecting results. 
+Defaults are one measured run and no warm-ups. CSV output includes host metadata as comment lines followed by the result table.
 
-### Example output
+### Measurement method and example results
 
-Sample output from a short 64-byte, 1,000-iteration run:
+Each measured run starts a fresh consumer process and performs the same synchronous request/acknowledgement loop for the selected number of iterations. Throughput uses total wall-clock time. p50 and p99 are calculated within each run; the displayed latency values are their means across runs, with sample standard deviations. CPU utilization is aggregated across the benchmark and consumer processes and summarized the same way. The benchmark does not pin processes to CPUs or control system load, so run it on an otherwise idle machine and compare results from the same host and software build.
 
-```text
-Mode                         Size (bytes)   Iterations   Round Trips/s   p50 Latency (ns)   p99 Latency (ns)   CPU (%)
-socket                       64             1,000         55,380.7        11,938             131,983             93.6986
-shm-mutex                    64             1,000         48,013.9        18,157             129,019             76.5150
-spsc                         64             1,000        748,612.0           791               3,215            206.0930
-spsc-unpadded                64             1,000        877,095.0           761               1,161            202.9600
-spsc-eventfd                 64             1,000         61,984.8        13,269              73,958             76.2413
-spsc-unpadded-eventfd        64             1,000         34,948.8        18,016              47,860             52.9999
-```
+Example measured on Linux `7.3.6-arch1-2`, x86_64, an 11th Gen Intel Core i5-11400H, with 12 online processors. Each cell is mean round trips/s ± sample standard deviation across five runs, after one warm-up; each run performed 1,000 round trips:
 
-*Note: These are sample measurements from a single run. Results vary with CPU architecture, scheduling, and system load. CPU utilization can exceed 100% when multiple processes use CPU time concurrently.*
+| Payload |      Unix socket |      Shared mutex |      SPSC polling |      SPSC eventfd |
+| ------: | ---------------: | ---------------: | ---------------: | ---------------: |
+|    64 B | 249,809 ± 7,371 | 239,200 ± 4,186 | 860,529 ± 6,497 | 247,009 ± 2,673 |
+|   1 KiB | 149,275 ± 3,169 | 174,669 ± 1,944 | 146,024 ± 1,505 |  95,399 ± 1,722 |
+|   4 KiB |  75,549 ± 1,709 |  92,016 ± 1,001 |  40,852 ± 457 |  35,412 ± 299 |
+|  64 KiB |  11,218 ± 115 |  10,742 ± 194 |   2,644 ± 23 |   2,530 ± 21 |
+
+At 64 bytes, the SPSC polling mode's mean p99 latency was 1.20 ± 0.04 microseconds; the socket baseline was 8.24 ± 1.45 microseconds. At 64 KiB the SPSC mode was slower than the socket and mutex modes, illustrating that results depend on payload size and this implementation's copy-based ring workload. These are example measurements, not performance guarantees. The five-run sample is useful for demonstrating run-to-run variation, but stronger comparisons should use more iterations and runs on a controlled, otherwise idle system.
+
+CPU utilization can exceed 100% because it sums CPU time consumed by both processes.
 
 ## Make targets
 
@@ -75,7 +80,7 @@ make test-spsc-eventfd SIZE=1024 ITERATIONS=10000
 make test-spsc-unpadded-eventfd SIZE=1024 ITERATIONS=10000
 ```
 
-Despite the `test-` prefix, only `make test-ring` runs the registered correctness tests; the other `test-*` targets run benchmark modes. Use CTest to run both correctness test executables.
+**Correctness tests:** Run `ctest --test-dir build --output-on-failure` to run both test executables. The `make test-socket`, `make test-shm-mutex`, and `make test-spsc*` targets run benchmarks; despite their names, they are not correctness tests. `make test-ring` runs CTest.
 
 ## Limitations
 

@@ -10,13 +10,18 @@
 #include <array>
 #include <atomic>
 #include <chrono>
+#include <cmath>
 #include <cstdint>
 #include <cstring>
+#include <fstream>
+#include <iomanip>
 #include <iostream>
 #include <new>
+#include <numeric>
 #include <stdexcept>
 #include <string>
 #include <thread>
+#include <sys/utsname.h>
 #include <sys/wait.h>
 #include <sys/resource.h>
 #include <unistd.h>
@@ -35,6 +40,17 @@ struct Result {
   double seconds;
   std::vector<std::uint64_t> latency_ns;
   double cpu_percent;
+};
+
+struct Summary {
+  double throughput_mean;
+  double throughput_sd;
+  double p50_mean;
+  double p50_sd;
+  double p99_mean;
+  double p99_sd;
+  double cpu_mean;
+  double cpu_sd;
 };
 
 void fail(SharedStatus *status) {
@@ -330,18 +346,87 @@ Result run_socket(std::size_t size, std::uint64_t count) {
   return result;
 }
 
-void print_result(const std::string &mode, std::size_t size,
-                  std::uint64_t count, const Result &result) {
+std::uint64_t percentile(const Result &result, double p) {
   auto values = result.latency_ns;
   std::sort(values.begin(), values.end());
-  const auto percentile = [&](double p) {
-    return values[std::min(values.size() - 1,
-                           static_cast<std::size_t>(p * values.size()))];
-  };
-  std::cout << mode << "  " << size << "  " << count << "  "
-            << static_cast<double>(count) / result.seconds << "  "
-            << percentile(.50) << "  " << percentile(.99) << "  "
-            << result.cpu_percent << '\n';
+  return values[std::min(values.size() - 1,
+                         static_cast<std::size_t>(p * values.size()))];
+}
+
+std::pair<double, double> mean_sd(const std::vector<double> &values) {
+  const double mean = std::accumulate(values.begin(), values.end(), 0.0) /
+                      static_cast<double>(values.size());
+  if (values.size() < 2)
+    return {mean, 0.0};
+  double squared = 0;
+  for (const auto value : values)
+    squared += (value - mean) * (value - mean);
+  return {mean, std::sqrt(squared / static_cast<double>(values.size() - 1))};
+}
+
+Summary summarize(const std::vector<Result> &runs, std::uint64_t count) {
+  std::vector<double> throughput, p50, p99, cpu;
+  for (const auto &run : runs) {
+    throughput.push_back(static_cast<double>(count) / run.seconds);
+    p50.push_back(static_cast<double>(percentile(run, .50)));
+    p99.push_back(static_cast<double>(percentile(run, .99)));
+    cpu.push_back(run.cpu_percent);
+  }
+  const auto [throughput_mean, throughput_sd] = mean_sd(throughput);
+  const auto [p50_mean, p50_sd] = mean_sd(p50);
+  const auto [p99_mean, p99_sd] = mean_sd(p99);
+  const auto [cpu_mean, cpu_sd] = mean_sd(cpu);
+  return {throughput_mean, throughput_sd, p50_mean, p50_sd,
+          p99_mean,       p99_sd,       cpu_mean, cpu_sd};
+}
+
+std::string cpu_model() {
+  std::ifstream cpuinfo("/proc/cpuinfo");
+  std::string line;
+  while (std::getline(cpuinfo, line)) {
+    const auto separator = line.find(':');
+    if (separator == std::string::npos)
+      continue;
+    const auto key = line.substr(0, separator);
+    if (key.find("model name") == 0 || key.find("Hardware") == 0)
+      return line.substr(separator + 2);
+  }
+  return "unknown";
+}
+
+void print_host(bool csv) {
+  utsname system{};
+  if (::uname(&system) != 0)
+    throw std::runtime_error("uname failed");
+  const auto processors = ::sysconf(_SC_NPROCESSORS_ONLN);
+  if (csv) {
+    std::cout << "# system=" << system.sysname << ' ' << system.release << '\n'
+              << "# machine=" << system.machine << '\n'
+              << "# cpu=" << cpu_model() << '\n'
+              << "# online_processors=" << processors << '\n';
+  } else {
+    std::cout << "System: " << system.sysname << ' ' << system.release
+              << " (" << system.machine << ")\nCPU: " << cpu_model()
+              << "\nOnline processors: " << processors << '\n';
+  }
+}
+
+void run_mode(const std::string &mode, std::size_t size, std::uint64_t count,
+              Result &result) {
+  if (mode == "socket")
+    result = run_socket(size, count);
+  else if (mode == "shm-mutex")
+    result = run_mutex(size, count);
+  else if (mode == "spsc")
+    result = run_shared_ring<ipc::SpscRing>(size, count, false);
+  else if (mode == "spsc-unpadded")
+    result = run_shared_ring<ipc::UnpaddedSpscRing>(size, count, false);
+  else if (mode == "spsc-eventfd")
+    result = run_shared_ring<ipc::SpscRing>(size, count, true);
+  else if (mode == "spsc-unpadded-eventfd")
+    result = run_shared_ring<ipc::UnpaddedSpscRing>(size, count, true);
+  else
+    throw std::runtime_error("unknown mode: " + mode);
 }
 
 } // namespace
@@ -351,6 +436,8 @@ int main(int argc, char **argv) {
     std::string mode = "all";
     std::size_t size = 1024;
     std::uint64_t count = 10000;
+    std::size_t runs = 1;
+    std::size_t warmups = 0;
     bool all_sizes = false;
     bool csv = false;
     for (int i = 1; i < argc; ++i) {
@@ -358,7 +445,8 @@ int main(int argc, char **argv) {
       if (argument == "--csv") {
         csv = true;
       } else if ((argument == "--mode" || argument == "--size" ||
-                  argument == "--iterations") &&
+                  argument == "--iterations" || argument == "--runs" ||
+                  argument == "--warmup") &&
                  i + 1 < argc) {
         const std::string value = argv[++i];
         if (argument == "--mode")
@@ -368,18 +456,22 @@ int main(int argc, char **argv) {
             all_sizes = true;
           else
             size = std::stoull(value);
-        } else {
+        } else if (argument == "--iterations") {
           count = std::stoull(value);
+        } else if (argument == "--runs") {
+          runs = std::stoull(value);
+        } else {
+          warmups = std::stoull(value);
         }
       } else {
         throw std::runtime_error(
             "usage: ipc_bench --mode socket|shm-mutex|spsc|"
             "spsc-unpadded|spsc-eventfd|spsc-unpadded-eventfd|all "
-            "--size N|all --iterations N [--csv]");
+            "--size N|all --iterations N [--runs N] [--warmup N] [--csv]");
       }
     }
     if ((!all_sizes && (size < sizeof(std::uint64_t) || size > kMaxPayload)) ||
-        count == 0)
+        count == 0 || runs == 0)
       throw std::runtime_error(
           "size must be 8..65536 and iterations must be positive");
     const std::vector<std::size_t> sizes =
@@ -391,43 +483,44 @@ int main(int argc, char **argv) {
                                        "spsc-unpadded", "spsc-eventfd",
                                        "spsc-unpadded-eventfd"}
             : std::vector<std::string>{mode};
+    print_host(csv);
     if (csv)
-      std::cout << "mode,size,iterations,round_trips_per_second,p50_ns,p99_ns,"
-                   "cpu_percent\n";
+      std::cout << "mode,size,iterations,runs,warmups,throughput_mean,"
+                   "throughput_sd,p50_mean_ns,p50_sd_ns,p99_mean_ns,p99_sd_ns,"
+                   "cpu_mean_percent,cpu_sd_percent\n";
     else
-      std::cout << "Mode  Size  Iterations  Round trips/s  p50(ns)  p99(ns)  CPU(%)\n";
+      std::cout << "Mode Size Iterations Runs Warmups Throughput(rt/s, mean +/-"
+                   " SD) p50(ns, mean +/- SD) p99(ns, mean +/- SD) CPU(%, mean"
+                   " +/- SD)\n";
     for (const auto current_size : sizes) {
       for (const auto &current_mode : modes) {
-        Result result;
-        if (current_mode == "socket")
-          result = run_socket(current_size, count);
-        else if (current_mode == "shm-mutex")
-          result = run_mutex(current_size, count);
-        else if (current_mode == "spsc")
-          result = run_shared_ring<ipc::SpscRing>(current_size, count, false);
-        else if (current_mode == "spsc-unpadded")
-          result =
-              run_shared_ring<ipc::UnpaddedSpscRing>(current_size, count, false);
-        else if (current_mode == "spsc-eventfd")
-          result = run_shared_ring<ipc::SpscRing>(current_size, count, true);
-        else if (current_mode == "spsc-unpadded-eventfd")
-          result =
-              run_shared_ring<ipc::UnpaddedSpscRing>(current_size, count, true);
-        else
-          throw std::runtime_error("unknown mode: " + current_mode);
+        for (std::size_t i = 0; i < warmups; ++i) {
+          Result ignored;
+          run_mode(current_mode, current_size, count, ignored);
+        }
+        std::vector<Result> results;
+        results.reserve(runs);
+        for (std::size_t i = 0; i < runs; ++i) {
+          Result result;
+          run_mode(current_mode, current_size, count, result);
+          results.push_back(std::move(result));
+        }
+        const auto summary = summarize(results, count);
         if (csv) {
-          auto values = result.latency_ns;
-          std::sort(values.begin(), values.end());
-          const auto q = [&](double p) {
-            return values[std::min(values.size() - 1,
-                                   static_cast<std::size_t>(p * values.size()))];
-          };
           std::cout << current_mode << ',' << current_size << ',' << count
-                    << ',' << static_cast<double>(count) / result.seconds << ','
-                    << q(.50) << ',' << q(.99) << ',' << result.cpu_percent
-                    << '\n';
+                    << ',' << runs << ',' << warmups << ','
+                    << summary.throughput_mean << ',' << summary.throughput_sd
+                    << ',' << summary.p50_mean << ',' << summary.p50_sd << ','
+                    << summary.p99_mean << ',' << summary.p99_sd << ','
+                    << summary.cpu_mean << ',' << summary.cpu_sd << '\n';
         } else {
-          print_result(current_mode, current_size, count, result);
+          std::cout << std::fixed << std::setprecision(2) << current_mode << ' '
+                    << current_size << ' ' << count << ' ' << runs << ' '
+                    << warmups << ' ' << summary.throughput_mean << " +/- "
+                    << summary.throughput_sd << ' ' << summary.p50_mean
+                    << " +/- " << summary.p50_sd << ' ' << summary.p99_mean
+                    << " +/- " << summary.p99_sd << ' ' << summary.cpu_mean
+                    << " +/- " << summary.cpu_sd << '\n';
         }
       }
     }
