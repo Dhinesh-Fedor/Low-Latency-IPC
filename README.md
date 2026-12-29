@@ -12,6 +12,7 @@ The benchmark explores synchronization, data transfer, cache-line padding, and n
 
 - SPSC ring with acquire/release atomics and padded or unpadded indices.
 - Retry polling with `std::this_thread::yield()` or `eventfd` notification.
+- The mutex channel passes data under a process-shared mutex and condition variable; its benchmark also signals each reply through `eventfd`.
 - Sequence-numbered requests with payload validation and a fixed 8-byte acknowledgement across the main benchmark modes.
 - Throughput, p50/p99 round-trip latency, and aggregate CPU utilization measured at runtime.
 
