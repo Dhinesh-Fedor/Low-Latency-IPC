@@ -27,6 +27,8 @@ cmake --build build
 ctest --test-dir build --output-on-failure
 ```
 
+The default build type is `Release`, because unoptimized benchmark results are misleading.
+
 CTest runs `ring_test` and `ipc_test`. The project builds four executables:
 
 - `ipc_bench` — main cross-process benchmark.
@@ -54,16 +56,28 @@ Defaults are one measured run and no warm-ups. CSV output includes host metadata
 
 Each run forks a fresh consumer and performs the same request/acknowledgement workload. Results show mean ± sample standard deviation across runs; CPU use includes both processes. Processes are not CPU-pinned, so results vary with host and system load. CPU use may exceed 100% because both processes are counted.
 
-Example results: Linux `7.3.6-arch1-2`, x86_64, Intel Core i5-11400H; five runs, one warm-up, 1,000 round trips per run. Cells show mean throughput ± sample standard deviation:
+Example results: Linux `7.3.10-arch1-1`, x86_64, Intel Core i5-11400H, Release build; five runs and one warm-up. Each run has 100,000 round trips, or 10,000 at 64 KiB. Cells show mean round trips per second ± sample standard deviation:
 
-| Payload |      Unix socket |      Shared mutex |      SPSC polling |      SPSC eventfd |
-| ------: | ---------------: | ---------------: | ---------------: | ---------------: |
-|    64 B | 249,809 ± 7,371 | 239,200 ± 4,186 | 860,529 ± 6,497 | 247,009 ± 2,673 |
-|   1 KiB | 149,275 ± 3,169 | 174,669 ± 1,944 | 146,024 ± 1,505 |  95,399 ± 1,722 |
-|   4 KiB |  75,549 ± 1,709 |  92,016 ± 1,001 |  40,852 ± 457 |  35,412 ± 299 |
-|  64 KiB |  11,218 ± 115 |  10,742 ± 194 |   2,644 ± 23 |   2,530 ± 21 |
+| Payload |       Unix socket |      Shared mutex |       SPSC polling |     SPSC eventfd |
+| ------: | ----------------: | ----------------: | -----------------: | ---------------: |
+|    64 B |  263,307 ± 12,237 |  225,600 ± 20,001 | 2,050,616 ± 24,798 |  276,591 ± 9,142 |
+|   1 KiB |   222,529 ± 1,708 |  224,871 ± 13,860 | 1,152,771 ± 29,732 | 259,335 ± 10,020 |
+|   4 KiB |   134,527 ± 8,298 |   178,787 ± 3,765 |    488,632 ± 3,325 |  194,144 ± 3,784 |
+|  64 KiB |      31,999 ± 801 |      36,675 ± 641 |       41,697 ± 508 |     37,409 ± 558 |
 
-At 64 B, SPSC polling p99 was 1.20 ± 0.04 µs versus 8.24 ± 1.45 µs for sockets. At 64 KiB, SPSC was slower than sockets and mutexes. These host-specific samples are illustrative; use longer runs on an idle system for stronger comparisons.
+At 64 B, SPSC polling latency was 424 ns at p50 and 604 ns at p99, versus 3.63 µs and 6.19 µs for sockets. The advantage shrinks as payloads grow, because copying and checking the data starts to dominate. Polling also keeps about two CPU cores busy, while the eventfd variant uses less than one.
+
+The machine was running other work during these measurements, so treat them as illustrative and use an idle system for stronger comparisons.
+
+### Copying in the ring
+
+The ring originally copied one byte at a time and computed `% capacity` for every byte. It now uses at most two `memcpy` calls per message: up to the end of the buffer, then the wrapped part. Median of three alternating Release runs, in SPSC polling round trips per second:
+
+| Payload | Byte loop |  `memcpy` | Speedup |
+| ------: | --------: | --------: | ------: |
+|    64 B | 1,311,252 | 2,047,621 |    1.6x |
+|   4 KiB |    46,376 |   478,362 |   10.3x |
+|  64 KiB |     2,939 |    40,899 |   13.9x |
 
 ## Make targets
 

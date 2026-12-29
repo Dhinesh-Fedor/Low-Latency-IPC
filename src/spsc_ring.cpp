@@ -1,5 +1,6 @@
 #include "ipc/spsc_ring.hpp"
 
+#include <algorithm>
 #include <cstring>
 
 namespace ipc {
@@ -40,8 +41,11 @@ bool BasicSpscRing<Padded>::push(const std::byte *p, std::size_t n) {
   if (h - t > cap_ || n > cap_ - (h - t))
     return false;
 
-  for (std::size_t i = 0; i < n; ++i)
-    data_[(h + i) % cap_] = p[i];
+  // Copy up to the end of the buffer, then wrap around for the rest.
+  const auto offset = static_cast<std::size_t>(h % cap_);
+  const auto first = std::min(n, cap_ - offset);
+  std::memcpy(data_ + offset, p, first);
+  std::memcpy(data_, p + first, n - first);
   head_.value.store(h + n, std::memory_order_release);
   return true;
 }
@@ -60,8 +64,10 @@ bool BasicSpscRing<Padded>::pop(std::byte *p, std::size_t n) {
   if (h < t || n > h - t)
     return false;
 
-  for (std::size_t i = 0; i < n; ++i)
-    p[i] = data_[(t + i) % cap_];
+  const auto offset = static_cast<std::size_t>(t % cap_);
+  const auto first = std::min(n, cap_ - offset);
+  std::memcpy(p, data_ + offset, first);
+  std::memcpy(p + first, data_, n - first);
   tail_.value.store(t + n, std::memory_order_release);
   return true;
 }
